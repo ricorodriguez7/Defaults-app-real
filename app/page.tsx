@@ -5,9 +5,12 @@ import { usePathname, useRouter } from 'next/navigation';
 import { signIn, signOut, useSession } from 'next-auth/react';
 import * as XLSX from 'xlsx';
 import { downloadWorkbook, MAX_EXCEL_BYTES, MAX_EXCEL_FILE_MESSAGE } from '@/lib/excel-download';
+import { useStagedList } from '@/lib/use-staged-list';
 import DCSummaryTab from './dc-summary';
 import DCTab from './dc-tab';
 import DashboardDCTab from './dashboard-dc-tab';
+import VirtualizedList from './virtualized-list';
+import VirtualizedTable from './virtualized-table';
 
 type Student = {
   rollNo: string;
@@ -33,6 +36,8 @@ type Member = {
 type DefaultRecord = {
   id: string;
   rollNo: string;
+  batch?: 'junior' | 'senior';
+  studentName?: string;
   company: string;
   typeId: string;
   typeName: string;
@@ -139,6 +144,27 @@ async function responseJson(response: Response) {
   return data;
 }
 
+async function fetchAllPages<T>(url: string) {
+  const parsed = new URL(url, window.location.origin);
+  parsed.searchParams.set('limit', '200');
+  parsed.searchParams.delete('cursor');
+  const items: T[] = [];
+  let cursor: string | null = null;
+  do {
+    if (cursor) parsed.searchParams.set('cursor', cursor);
+    else parsed.searchParams.delete('cursor');
+    const response = await fetch(parsed, { cache: 'no-store' });
+    if (!(response.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
+      throw new Error('The server returned an unexpected response.');
+    }
+    const result = await responseJson(response);
+    if (!Array.isArray(result.items)) throw new Error('The server returned an invalid list response.');
+    items.push(...result.items);
+    cursor = result.nextCursor ?? null;
+  } while (cursor);
+  return items;
+}
+
 function parseSheet(file: File) {
   if (file.size > MAX_EXCEL_BYTES) throw new Error(MAX_EXCEL_FILE_MESSAGE);
   return file.arrayBuffer().then((buffer) => {
@@ -195,8 +221,6 @@ export default function HomePage() {
   const [defaultSearch, setDefaultSearch] = useState('');
   const [defaultStatusFilter, setDefaultStatusFilter] = useState('active');
   const [studentDetail, setStudentDetail] = useState<{ student: Student; defaults: StudentHistoryDefault[] } | null>(null);
-  const [activity, setActivity] = useState<EventRecord[]>([]);
-  const [activityHasMore, setActivityHasMore] = useState(false);
   const [activityFilters, setActivityFilters] = useState({ memberId: '', team: '', type: '', from: '', to: '', rollNo: '', batch: '', category: 'important', skip: 0 });
   const [activityChip, setActivityChip] = useState<'important' | 'dc' | 'members' | 'imports' | 'all'>('important');
   const [expandedActivity, setExpandedActivity] = useState<string[]>([]);
@@ -204,8 +228,15 @@ export default function HomePage() {
   const [studentBatchFilter, setStudentBatchFilter] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
   const [selectedStudentRollNos, setSelectedStudentRollNos] = useState<string[]>([]);
+  const [allMatchingStudentsSelected, setAllMatchingStudentsSelected] = useState(false);
   const [bulkStudentBatch, setBulkStudentBatch] = useState('');
-  const [batchConfirmation, setBatchConfirmation] = useState<{ rollNos: string[]; batch: 'junior' | 'senior' | ''; promote: boolean } | null>(null);
+  const [batchConfirmation, setBatchConfirmation] = useState<{
+    rollNos: string[];
+    batch: 'junior' | 'senior' | '';
+    promote: boolean;
+    filters?: { batch?: string; q?: string };
+    count: number;
+  } | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [memberTeamFilter, setMemberTeamFilter] = useState('');
   const [memberStatusFilter, setMemberStatusFilter] = useState('all');
@@ -235,24 +266,55 @@ export default function HomePage() {
   const [managedTypes, setManagedTypes] = useState<DefaultType[]>([]);
   const [typeDeleteTarget, setTypeDeleteTarget] = useState<DefaultType | null>(null);
 
+  const [debouncedDefaultSearch, setDebouncedDefaultSearch] = useState(defaultSearch);
+  const [debouncedRosterSearch, setDebouncedRosterSearch] = useState(rosterSearch);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedDefaultSearch(defaultSearch.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [defaultSearch]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedRosterSearch(rosterSearch.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [rosterSearch]);
+
+  const defaultListUrl = useMemo(() => {
+    const params = new URLSearchParams({
+      status: showRemoved ? 'all' : defaultStatusFilter,
+      sort: 'newest',
+    });
+    if (batchFilter) params.set('batch', batchFilter);
+    if (debouncedDefaultSearch) params.set('q', debouncedDefaultSearch);
+    return `/api/defaults?${params.toString()}`;
+  }, [showRemoved, defaultStatusFilter, batchFilter, debouncedDefaultSearch]);
+  const defaultList = useStagedList<DefaultRecord>(
+    defaultListUrl,
+    sessionStatus === 'authenticated' && view === 'defaults' && dashboardTab === 'overview',
+  );
+  const studentListUrl = useMemo(() => {
+    const params = new URLSearchParams();
+    if (view === 'roster-batches') {
+      if (studentBatchFilter) params.set('batch', studentBatchFilter);
+      if (debouncedRosterSearch) params.set('q', debouncedRosterSearch);
+    }
+    return `/api/students?${params.toString()}`;
+  }, [view, studentBatchFilter, debouncedRosterSearch]);
+  const studentList = useStagedList<Student>(
+    studentListUrl,
+    sessionStatus === 'authenticated' && (view === 'defaults' || view === 'roster-batches'),
+  );
+  const activityListUrl = useMemo(() => {
+    const params = new URLSearchParams(Object.entries(activityFilters)
+      .filter(([key, value]) => key !== 'skip' && Boolean(value))
+      .map(([key, value]) => [key, String(value)]));
+    return `/api/activity?${params.toString()}`;
+  }, [activityFilters]);
+  const activityList = useStagedList<EventRecord>(activityListUrl, sessionStatus === 'authenticated' && view === 'activity');
+  const activity = activityList.items;
   const studentsByRollNo = useMemo(
     () => new Map(students.map((student) => [normalizeRollNo(student.rollNo), student])),
     [students],
   );
-  const activeDefaults = useMemo(() => {
-    const query = defaultSearch.trim().toLowerCase();
-    return defaults.filter((record) =>
-      (showRemoved || record.status !== 'removed') &&
-      (defaultStatusFilter === 'all' || (defaultStatusFilter === 'active'
-        ? record.status !== 'removed'
-        : record.status === defaultStatusFilter)) &&
-      (!batchFilter || (batchFilter === 'not_set'
-        ? !studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch
-        : studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch === batchFilter)) &&
-      (!query || [record.rollNo, record.company, record.typeName, record.loggedByName].some((value) => value.toLowerCase().includes(query))),
-    );
-  }, [defaults, showRemoved, defaultSearch, defaultStatusFilter, batchFilter, studentsByRollNo]);
-  const includeRemovedDefaults = showRemoved || defaultStatusFilter === 'removed' || defaultStatusFilter === 'all';
+  const activeDefaults = defaults;
   const selectableMembers = useMemo(
     () => members.filter((member) => member.active && isSelectableTeam(member.team)),
     [members],
@@ -266,12 +328,14 @@ export default function HomePage() {
     (!studentBatchFilter || (studentBatchFilter === 'not_set' ? !student.batch : student.batch === studentBatchFilter)) &&
     (!rosterSearch.trim() || `${student.name} ${student.rollNo}`.toLowerCase().includes(rosterSearch.trim().toLowerCase())),
   ), [students, studentBatchFilter, rosterSearch]);
-  const rosterBatchCounts = useMemo(() => ({
-    total: students.length,
-    junior: students.filter((student) => student.batch === 'junior').length,
-    senior: students.filter((student) => student.batch === 'senior').length,
-    notSet: students.filter((student) => !student.batch).length,
-  }), [students]);
+  const rosterBatchCounts = {
+    total: studentList.total,
+    ...((studentList.meta.batchCounts as { junior: number; senior: number; notSet: number } | undefined) ?? {
+      junior: students.filter((student) => student.batch === 'junior').length,
+      senior: students.filter((student) => student.batch === 'senior').length,
+      notSet: students.filter((student) => !student.batch).length,
+    }),
+  };
   const studentRouteRollNo = useMemo(() => {
     if (!pathname?.startsWith('/students/')) return '';
     try {
@@ -281,25 +345,26 @@ export default function HomePage() {
     }
   }, [pathname]);
 
-  const loadDashboard = useCallback(async () => {
+  useEffect(() => setDefaults(defaultList.items), [defaultList.items]);
+  useEffect(() => setStudents(studentList.items), [studentList.items]);
+
+  const loadDashboard = useCallback(async (refreshLists = true) => {
     setDashboardLoading(true);
     try {
-      const [studentsResponse, defaultsResponse, typesResponse, membersResponse, summaryResponse] = await Promise.all([
-        fetch('/api/students', { cache: 'no-store' }),
-        fetch(`/api/defaults?includeRemoved=${includeRemovedDefaults}`, { cache: 'no-store' }),
+      const [typesResponse, membersResponse, summaryResponse] = await Promise.all([
         fetch('/api/default-types', { cache: 'no-store' }),
         fetch('/api/members', { cache: 'no-store' }),
         fetch('/api/dashboard/summary', { cache: 'no-store' }),
       ]);
-      const [studentsData, defaultsData, typesData, membersData, summaryData] = await Promise.all([
-        responseJson(studentsResponse),
-        responseJson(defaultsResponse),
+      const [typesData, membersData, summaryData] = await Promise.all([
         responseJson(typesResponse),
         responseJson(membersResponse),
         responseJson(summaryResponse),
       ]);
-      setStudents(studentsData);
-      setDefaults(defaultsData);
+      if (refreshLists) {
+        defaultList.refresh();
+        studentList.refresh();
+      }
       setDashboardCounts(summaryData.counts);
       setDefaultTypes(typesData);
       setMembers(membersData);
@@ -310,11 +375,11 @@ export default function HomePage() {
     } finally {
       setDashboardLoading(false);
     }
-  }, [accountEmail, includeRemovedDefaults]);
+  }, [accountEmail, defaultList.refresh, studentList.refresh]);
 
   useEffect(() => {
     if (sessionStatus === 'authenticated') {
-      loadDashboard().catch((error) => setStatusMessage(error instanceof Error ? error.message : 'Unable to load tracker data.'));
+      loadDashboard(false).catch((error) => setStatusMessage(error instanceof Error ? error.message : 'Unable to load tracker data.'));
     }
   }, [sessionStatus, loadDashboard]);
 
@@ -883,18 +948,28 @@ export default function HomePage() {
   }
 
   function updateSelectedStudentBatches() {
-    if (!selectedStudentRollNos.length || !bulkStudentBatch) return;
+    if ((!selectedStudentRollNos.length && !allMatchingStudentsSelected) || !bulkStudentBatch) return;
     setBatchConfirmation({
       rollNos: [...selectedStudentRollNos],
       batch: bulkStudentBatch === 'junior' ? 'junior' : bulkStudentBatch === 'senior' ? 'senior' : '',
       promote: false,
+      filters: allMatchingStudentsSelected ? {
+        ...(studentBatchFilter ? { batch: studentBatchFilter } : {}),
+        ...(debouncedRosterSearch ? { q: debouncedRosterSearch } : {}),
+      } : undefined,
+      count: allMatchingStudentsSelected ? studentList.total : selectedStudentRollNos.length,
     });
   }
 
   function confirmPromoteJuniorBatch() {
-    const juniorRollNos = students.filter((student) => student.batch === 'junior').map((student) => student.rollNo);
-    if (!juniorRollNos.length) return;
-    setBatchConfirmation({ rollNos: juniorRollNos, batch: 'senior', promote: true });
+    if (!rosterBatchCounts.junior) return;
+    setBatchConfirmation({
+      rollNos: [],
+      batch: 'senior',
+      promote: true,
+      filters: { batch: 'junior' },
+      count: rosterBatchCounts.junior,
+    });
   }
 
   async function confirmBatchUpdate() {
@@ -902,10 +977,11 @@ export default function HomePage() {
     try {
       const result = await responseJson(await fetch('/api/students/batch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rollNos: batchConfirmation.rollNos, batch: batchConfirmation.batch }),
+        body: JSON.stringify({ rollNos: batchConfirmation.rollNos, filters: batchConfirmation.filters, batch: batchConfirmation.batch }),
       }));
       setStatusMessage(`Updated ${result.updated} students${result.notFound ? `; ${result.notFound} were not found` : ''}.`);
       setSelectedStudentRollNos([]);
+      setAllMatchingStudentsSelected(false);
       setBulkStudentBatch('');
       setBatchConfirmation(null);
       await loadDashboard();
@@ -944,35 +1020,23 @@ export default function HomePage() {
     }
   }
 
-  async function loadActivity() {
-    const query = new URLSearchParams(Object.entries(activityFilters).filter(([, value]) => value).map(([key, value]) => [key, String(value)]));
-    try {
-      const result = await responseJson(await fetch(`/api/activity?${query.toString()}`, { cache: 'no-store' }));
-      setActivity((current) => activityFilters.skip ? [...current, ...result.events] : result.events);
-      setActivityHasMore(result.hasMore);
-    } catch (error) {
-      setStatusMessage(error instanceof Error ? error.message : 'Unable to load activity.');
-    }
-  }
-
-  useEffect(() => {
-    if (sessionStatus === 'authenticated' && view === 'activity') void loadActivity();
-  }, [sessionStatus, view, activityFilters]);
-
   async function exportWorkbook() {
     try {
-      const query = new URLSearchParams(Object.entries(activityFilters).filter(([, value]) => value).map(([key, value]) => [key, String(value)]));
-      query.set('limit', '10000');
-      const historyResult = await responseJson(await fetch(`/api/activity?${query.toString()}`, { cache: 'no-store' }));
-      const history: EventRecord[] = historyResult.events;
+      const query = new URLSearchParams(Object.entries(activityFilters)
+        .filter(([key, value]) => key !== 'skip' && Boolean(value))
+        .map(([key, value]) => [key, String(value)]));
+      const history: EventRecord[] = await fetchAllPages(`/api/activity?${query.toString()}`);
+      const allDefaults: DefaultRecord[] = await fetchAllPages('/api/defaults?status=all&sort=newest');
+      const allStudents: Student[] = await fetchAllPages('/api/students');
       const eventDefaultIds = new Set(history.map((event) => event.defaultId).filter(Boolean));
-      const visibleDefaults = defaults.filter((record) =>
+      const visibleDefaults = allDefaults.filter((record) =>
         (showRemoved || record.status !== 'removed') &&
         (!activityFilters.rollNo || normalizeRollNo(record.rollNo) === normalizeRollNo(activityFilters.rollNo)) &&
         (!Object.values(activityFilters).some(Boolean) || eventDefaultIds.has(record.id)),
       );
       const selectedRollNos = new Set(history.map((event) => normalizeRollNo(event.rollNo)));
-      const summary = students
+      const allStudentsByRollNo = new Map(allStudents.map((student) => [normalizeRollNo(student.rollNo), student]));
+      const summary = allStudents
         .filter((student) => Object.values(activityFilters).every((value) => !value)
           ? true
           : selectedRollNos.has(normalizeRollNo(student.rollNo)))
@@ -985,8 +1049,8 @@ export default function HomePage() {
         }));
       const details = visibleDefaults.map((record) => ({
         'Roll number': record.rollNo,
-        Student: students.find((student) => normalizeRollNo(student.rollNo) === normalizeRollNo(record.rollNo))?.name ?? record.rollNo,
-        Batch: studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch ? `${studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch === 'junior' ? 'Junior' : 'Senior'} batch` : 'Not set',
+        Student: allStudentsByRollNo.get(normalizeRollNo(record.rollNo))?.name ?? record.rollNo,
+        Batch: allStudentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch ? `${allStudentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch === 'junior' ? 'Junior' : 'Senior'} batch` : 'Not set',
         Company: record.company,
         Type: record.typeName,
         Date: record.date,
@@ -1176,17 +1240,24 @@ export default function HomePage() {
           </aside>
         </section>
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <div className="sticky-filters mb-4 flex flex-wrap items-end justify-between gap-3 bg-white py-2"><div><h2 className="text-xl font-semibold text-slate-900">Defaults</h2><p className="text-sm text-slate-500">{activeDefaults.length} results</p></div><div className="flex flex-wrap items-end gap-3"><label className="text-sm">Search<input value={defaultSearch} onChange={(event) => setDefaultSearch(event.target.value)} placeholder="Student, company, type…" className="mt-1 min-h-11 rounded-lg border px-3" /></label><label className="text-sm">Batch<select value={batchFilter} onChange={(event) => setBatchFilter(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label><label className="text-sm">Status<select value={defaultStatusFilter} onChange={(event) => setDefaultStatusFilter(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="active">Active defaults</option><option value="all">All statuses</option><option value="logged">Logged</option><option value="locked">Locked</option><option value="removed">Removed</option></select></label></div></div>
-          <div className="responsive-table"><table className="min-w-full text-left text-sm"><thead className="border-b bg-slate-50 text-slate-600"><tr>{['Student', 'Batch', 'Company', 'Type', 'Logged by', 'Team', 'Date logged', 'Last updated by', 'Status', ...(defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved ? ['Removed on', 'DC date', 'Removal reason'] : []), 'Actions'].map((header) => <th key={header} className="px-3 py-3 font-medium">{header}</th>)}</tr></thead><tbody>
-            {activeDefaults.map((record) => <tr key={record.id} className={`border-b align-top ${record.status === 'removed' ? 'bg-slate-50 text-slate-500' : ''}`}>
-              <td data-label="Student" className="px-3 py-3"><button type="button" className="text-left" onClick={() => openStudentPage(record.rollNo)}><span className="block font-medium text-indigo-700">{students.find((student) => normalizeRollNo(student.rollNo) === normalizeRollNo(record.rollNo))?.name ?? record.rollNo}</span><span className="text-xs text-slate-500">{record.rollNo}</span></button></td>
-              <td data-label="Batch" className="px-3 py-3">{studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch ? `${studentsByRollNo.get(normalizeRollNo(record.rollNo))?.batch === 'junior' ? 'Junior' : 'Senior'} batch` : <span className="font-medium text-amber-700">Not set</span>}</td><td data-label="Company" className="px-3 py-3">{record.company}</td><td data-label="Type" className="px-3 py-3">{record.typeName}</td><td data-label="Logged by" className="px-3 py-3">{record.loggedByName}</td><td data-label="Team" className="px-3 py-3">{teamLabel(record.team)}</td><td data-label="Date logged" className="px-3 py-3">{new Date(record.createdAt).toLocaleString()}</td><td data-label="Last updated by" className="px-3 py-3">{record.updatedByName}</td>
+          <div className="sticky-filters mb-4 flex flex-wrap items-end justify-between gap-3 bg-white py-2"><div><h2 className="text-xl font-semibold text-slate-900">Defaults</h2><p className="text-sm text-slate-500">{defaultList.total} results</p></div><div className="flex flex-wrap items-end gap-3"><label className="text-sm">Search<input value={defaultSearch} onChange={(event) => setDefaultSearch(event.target.value)} placeholder="Student, company, type…" className="mt-1 min-h-11 rounded-lg border px-3" /></label><label className="text-sm">Batch<select value={batchFilter} onChange={(event) => setBatchFilter(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label><label className="text-sm">Status<select value={defaultStatusFilter} onChange={(event) => setDefaultStatusFilter(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="active">Active defaults</option><option value="all">All statuses</option><option value="logged">Logged</option><option value="locked">Locked</option><option value="removed">Removed</option></select></label></div></div>
+          <VirtualizedTable
+            items={activeDefaults}
+            getKey={(record) => record.id}
+            estimateSize={64}
+            colSpan={defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved ? 13 : 10}
+            header={<thead className="sticky top-0 z-10 border-b bg-slate-50 text-slate-600"><tr>{['Student', 'Batch', 'Company', 'Type', 'Logged by', 'Team', 'Date logged', 'Last updated by', 'Status', ...(defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved ? ['Removed on', 'DC date', 'Removal reason'] : []), 'Actions'].map((header) => <th key={header} className="px-3 py-3 font-medium">{header}</th>)}</tr></thead>}
+            empty={<tr><td colSpan={defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved ? 13 : 10} className="px-4 py-8 text-center text-slate-500">{defaultList.loading ? 'Loading defaults…' : defaultList.total ? 'No defaults on this page.' : 'No defaults match these filters.'}</td></tr>}
+            renderRow={(record) => <>
+              <td data-label="Student" className="px-3 py-3"><button type="button" className="text-left" onClick={() => openStudentPage(record.rollNo)}><span className="block font-medium text-indigo-700">{record.studentName ?? record.rollNo}</span><span className="text-xs text-slate-500">{record.rollNo}</span></button></td>
+              <td data-label="Batch" className="px-3 py-3">{record.batch ? `${record.batch === 'junior' ? 'Junior' : 'Senior'} batch` : <span className="font-medium text-amber-700">Not set</span>}</td><td data-label="Company" className="px-3 py-3">{record.company}</td><td data-label="Type" className="px-3 py-3">{record.typeName}</td><td data-label="Logged by" className="px-3 py-3">{record.loggedByName}</td><td data-label="Team" className="px-3 py-3">{teamLabel(record.team)}</td><td data-label="Date logged" className="px-3 py-3">{new Date(record.createdAt).toLocaleString()}</td><td data-label="Last updated by" className="px-3 py-3">{record.updatedByName}</td>
               <td data-label="Status" className="px-3 py-3"><span className={`status-badge ${record.status === 'locked' ? 'status-pending' : record.status === 'removed' ? 'status-danger' : 'status-success'}`}>{record.status === 'logged' ? 'Logged' : record.status === 'locked' ? 'Locked' : 'Removed'}</span></td>
               {(defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved) && <><td data-label="Removed on" className="px-3 py-3">{record.status === 'removed' && record.removedAt ? new Date(record.removedAt).toLocaleDateString() : '—'}</td><td data-label="DC date" className="px-3 py-3">{record.status === 'removed' ? record.dcDate ?? record.dcReference ?? '—' : '—'}</td><td data-label="Removal reason" className="px-3 py-3">{record.status === 'removed' ? record.removeReason ?? record.notes ?? '—' : '—'}</td></>}
               <td data-label="Actions" className="px-3 py-3"><button onClick={() => void openDefault(record)} className="rounded border px-2 py-1 text-xs">Details</button></td>
-            </tr>)}
-            {!activeDefaults.length && <tr><td colSpan={defaultStatusFilter === 'removed' || defaultStatusFilter === 'all' || showRemoved ? 13 : 10} className="px-4 py-8 text-center text-slate-500">{defaults.length ? 'No defaults match these filters.' : 'No defaults yet.'}</td></tr>}
-          </tbody></table></div>
+            </>}
+          />
+          {defaultList.error && <p role="alert" className="mt-3 text-sm text-rose-700">{defaultList.errorMessage} <button type="button" onClick={defaultList.retry} className="ml-2 underline">Retry</button></p>}
+          {!defaultList.error && defaultList.loadingMore && <p role="status" className="mt-3 text-sm text-slate-500">Loaded {defaults.length} of {defaultList.total} defaults. Loading more…</p>}
         </section>
         </> : <DashboardDCTab onOpenStudent={openStudentPage} />}
       </>}
@@ -1280,24 +1351,46 @@ export default function HomePage() {
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div className="flex flex-wrap items-end gap-3">
-              <label className="text-sm">Search roster<input value={rosterSearch} onChange={(event) => setRosterSearch(event.target.value)} placeholder="Name or roll number" className="mt-1 min-h-11 rounded-lg border px-3" /></label>
-              <label className="text-sm">Filter batch<select value={studentBatchFilter} onChange={(event) => setStudentBatchFilter(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label>
+              <label className="text-sm">Search roster<input value={rosterSearch} onChange={(event) => { setRosterSearch(event.target.value); setAllMatchingStudentsSelected(false); setSelectedStudentRollNos([]); }} placeholder="Name or roll number" className="mt-1 min-h-11 rounded-lg border px-3" /></label>
+              <label className="text-sm">Filter batch<select value={studentBatchFilter} onChange={(event) => { setStudentBatchFilter(event.target.value); setAllMatchingStudentsSelected(false); setSelectedStudentRollNos([]); }} className="mt-1 min-h-11 rounded-lg border px-3"><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label>
               <label className="text-sm">Set selected to<select value={bulkStudentBatch} onChange={(event) => setBulkStudentBatch(event.target.value)} className="mt-1 min-h-11 rounded-lg border px-3"><option value="">Choose batch</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="unset">Not set</option></select></label>
-              <button type="button" disabled={!selectedStudentRollNos.length || !bulkStudentBatch} onClick={updateSelectedStudentBatches} className="min-h-11 rounded-lg bg-indigo-600 px-3 text-sm text-white disabled:bg-slate-300">Update {selectedStudentRollNos.length} selected</button>
+              <button type="button" disabled={(!selectedStudentRollNos.length && !allMatchingStudentsSelected) || !bulkStudentBatch} onClick={updateSelectedStudentBatches} className="min-h-11 rounded-lg bg-indigo-600 px-3 text-sm text-white disabled:bg-slate-300">Update {allMatchingStudentsSelected ? studentList.total : selectedStudentRollNos.length} selected</button>
             </div>
-            <span className="text-sm text-slate-500">{filteredStudents.length} students shown</span>
+            <span className="text-sm text-slate-500">{studentList.total} students match</span>
           </div>
-          <div className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" aria-label="Select all visible students" checked={filteredStudents.length > 0 && filteredStudents.every((student) => selectedStudentRollNos.includes(student.rollNo))} onChange={(event) => setSelectedStudentRollNos((current) => event.target.checked ? Array.from(new Set([...current, ...filteredStudents.map((student) => student.rollNo)])) : current.filter((rollNo) => !filteredStudents.some((student) => student.rollNo === rollNo)))} />Select all visible</div>
-          <div className="responsive-table mt-2 max-h-[60vh] overflow-auto"><table className="min-w-full text-left text-sm"><thead className="sticky top-0 border-b bg-slate-50 text-slate-600"><tr><th className="px-3 py-2">Select</th><th className="px-3 py-2">Student</th><th className="px-3 py-2">Roll number</th><th className="px-3 py-2">Batch</th></tr></thead><tbody>
-            {filteredStudents.map((student) => <tr key={student.rollNo} className="border-b"><td data-label="Select" className="px-3 py-2"><input type="checkbox" aria-label={`Select ${student.name}`} checked={selectedStudentRollNos.includes(student.rollNo)} onChange={(event) => setSelectedStudentRollNos((current) => event.target.checked ? [...current, student.rollNo] : current.filter((rollNo) => rollNo !== student.rollNo))} /></td><td data-label="Student" className="px-3 py-2"><button type="button" onClick={() => openStudentPage(student.rollNo)} className="text-left font-medium text-indigo-700 hover:underline">{student.name}</button></td><td data-label="Roll number" className="px-3 py-2">{student.rollNo}</td><td data-label="Batch" className="px-3 py-2">{student.batch ? `${student.batch === 'junior' ? 'Junior' : 'Senior'} batch` : <span className="font-medium text-amber-700">Not set</span>}</td></tr>)}
-            {!filteredStudents.length && <tr><td colSpan={4} className="px-3 py-5 text-center text-slate-500">No students match this filter.</td></tr>}
-          </tbody></table></div>
+          <div className="mt-4 flex flex-wrap items-center gap-3 text-sm">
+            <label className="flex items-center gap-2"><input type="checkbox" aria-label="Select loaded students" checked={filteredStudents.length > 0 && filteredStudents.every((student) => selectedStudentRollNos.includes(student.rollNo))} onChange={(event) => {
+              setAllMatchingStudentsSelected(false);
+              setSelectedStudentRollNos((current) => event.target.checked
+                ? Array.from(new Set([...current, ...filteredStudents.map((student) => student.rollNo)]))
+                : current.filter((rollNo) => !filteredStudents.some((student) => student.rollNo === rollNo)));
+            }} />Select loaded students</label>
+            <button type="button" disabled={!studentList.total || debouncedRosterSearch !== rosterSearch.trim()} onClick={() => { setAllMatchingStudentsSelected(true); setSelectedStudentRollNos([]); }} className="text-indigo-700 underline disabled:text-slate-400">Select all {studentList.total} matching on server</button>
+            {allMatchingStudentsSelected && <span role="status">All {studentList.total} matching students selected.</span>}
+          </div>
+          <VirtualizedTable
+            items={filteredStudents}
+            getKey={(student) => student.rollNo}
+            estimateSize={48}
+            colSpan={4}
+            className="mt-2"
+            header={<thead className="sticky top-0 z-10 border-b bg-slate-50 text-slate-600"><tr><th className="px-3 py-2">Select</th><th className="px-3 py-2">Student</th><th className="px-3 py-2">Roll number</th><th className="px-3 py-2">Batch</th></tr></thead>}
+            empty={<tr><td colSpan={4} className="px-3 py-5 text-center text-slate-500">{studentList.loading ? 'Loading roster…' : 'No students match this filter.'}</td></tr>}
+            renderRow={(student) => <>
+              <td data-label="Select" className="px-3 py-2"><input type="checkbox" aria-label={`Select ${student.name}`} checked={allMatchingStudentsSelected || selectedStudentRollNos.includes(student.rollNo)} onChange={(event) => {
+                setAllMatchingStudentsSelected(false);
+                setSelectedStudentRollNos((current) => event.target.checked ? [...current, student.rollNo] : current.filter((rollNo) => rollNo !== student.rollNo));
+              }} /></td><td data-label="Student" className="px-3 py-2"><button type="button" onClick={() => openStudentPage(student.rollNo)} className="text-left font-medium text-indigo-700 hover:underline">{student.name}</button></td><td data-label="Roll number" className="px-3 py-2">{student.rollNo}</td><td data-label="Batch" className="px-3 py-2">{student.batch ? `${student.batch === 'junior' ? 'Junior' : 'Senior'} batch` : <span className="font-medium text-amber-700">Not set</span>}</td>
+            </>}
+          />
+          {studentList.error && <p role="alert" className="mt-3 text-sm text-rose-700">{studentList.errorMessage} <button type="button" onClick={studentList.retry} className="ml-2 underline">Retry</button></p>}
+          {!studentList.error && studentList.loadingMore && <p role="status" className="mt-3 text-sm text-slate-500">Loaded {students.length} of {studentList.total} students. Loading more…</p>}
         </section>
         {batchConfirmation && <div role="alertdialog" aria-modal="true" aria-labelledby="batch-confirmation-title" className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl">
             <h2 id="batch-confirmation-title" className="text-xl font-semibold">{batchConfirmation.promote
-              ? `Promote all ${batchConfirmation.rollNos.length} Junior batch ${batchConfirmation.rollNos.length === 1 ? 'student' : 'students'} to Senior batch?`
-              : `Set ${batchConfirmation.rollNos.length} ${batchConfirmation.rollNos.length === 1 ? 'student' : 'students'} to ${batchConfirmation.batch === 'junior' ? 'Junior batch' : batchConfirmation.batch === 'senior' ? 'Senior batch' : 'Not set'}?`}</h2>
+              ? `Promote all ${batchConfirmation.count} Junior batch ${batchConfirmation.count === 1 ? 'student' : 'students'} to Senior batch?`
+              : `Set ${batchConfirmation.count} ${batchConfirmation.count === 1 ? 'student' : 'students'} to ${batchConfirmation.batch === 'junior' ? 'Junior batch' : batchConfirmation.batch === 'senior' ? 'Senior batch' : 'Not set'}?`}</h2>
             <p className="mt-2 text-sm text-slate-600">This change will be recorded in the audit log.</p>
             <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setBatchConfirmation(null)} className="min-h-11 rounded-lg border px-4 py-2">Cancel</button><button type="button" onClick={() => void confirmBatchUpdate()} className="min-h-11 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">Confirm</button></div>
           </div>
@@ -1362,7 +1455,7 @@ export default function HomePage() {
       </section>}
 
       {view === 'activity' && <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="sticky-filters bg-white py-2"><h2 className="text-xl font-semibold">Activity</h2><p className="text-sm text-slate-500">{activity.length} results</p></div>
+        <div className="sticky-filters bg-white py-2"><h2 className="text-xl font-semibold">Activity</h2><p className="text-sm text-slate-500">{activityList.total} results</p></div>
         <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Activity category">
           {(['important', 'dc', 'members', 'imports', 'all'] as const).map((category) => <button key={category} type="button" aria-pressed={activityChip === category} onClick={() => { setActivityChip(category); setActivityFilters({ ...activityFilters, category, skip: 0 }); }} className={`rounded-full border px-3 py-1.5 text-sm ${activityChip === category ? 'border-indigo-600 bg-indigo-50 font-semibold text-indigo-700' : 'border-slate-300 text-slate-600'}`}>{category === 'dc' ? 'DC' : category[0].toUpperCase() + category.slice(1)}</button>)}
         </div>
@@ -1376,7 +1469,9 @@ export default function HomePage() {
           <label className="text-sm">Batch<select value={activityFilters.batch} onChange={(event) => setActivityFilters({ ...activityFilters, batch: event.target.value, skip: 0 })} className="mt-1 w-full rounded border px-2 py-2"><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label>
         </div>
         <Timeline events={activity} onOpenStudent={openStudentPage} />
-        {activityHasMore && <button type="button" onClick={() => setActivityFilters({ ...activityFilters, skip: activity.length })} className="mt-4 rounded-lg border px-4 py-2 text-sm font-medium">Load more</button>}
+        {activityList.error && <p role="alert" className="mt-3 text-sm text-rose-700">{activityList.errorMessage} <button type="button" onClick={activityList.retry} className="ml-2 underline">Retry</button></p>}
+        {!activityList.error && activityList.loading && <p role="status" className="mt-3 text-sm text-slate-500">Loading activity…</p>}
+        {!activityList.error && activityList.loadingMore && <p role="status" className="mt-3 text-sm text-slate-500">Loaded {activity.length} of {activityList.total} events. Loading more…</p>}
       </section>}
 
       {view === 'settings' && <section className="space-y-6">
@@ -1587,14 +1682,23 @@ function Timeline({ events, onOpenStudent }: { events: EventRecord[]; onOpenStud
     const day = new Date(group[0].at).toLocaleDateString();
     days.set(day, [...(days.get(day) ?? []), group]);
   }
-  return <div className="mt-4 space-y-6">{Array.from(days.entries()).map(([day, groups]) => <section key={day} aria-label={`Activity on ${day}`}>
-    <h3 className="sticky top-0 z-10 bg-white py-2 text-sm font-semibold text-slate-600">{day}</h3>
-    <ol className="space-y-2 border-l-2 border-indigo-100 pl-4">{groups.map((group) => {
+  const rows = Array.from(days.entries()).flatMap(([day, groups]) =>
+    groups.map((group, index) => ({ day, group, dayStart: index === 0 })),
+  );
+  return <VirtualizedList
+    items={rows}
+    getKey={(row) => row.group[0].eventId}
+    estimateSize={96}
+    className="mt-4 max-h-[70vh] border-l-2 border-indigo-100 pl-4"
+    renderItem={(row) => {
+      const { group } = row;
       const event = group[0];
       const title = labels[event.type] ?? event.type.replaceAll('_', ' ');
       const expandable = group.length > 1 || Boolean(event.reason || event.note || event.dcReference || event.changes || event.enteredByEmail);
-      return <li key={event.eventId} className="relative rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-        <span className="absolute -left-[23px] top-4 h-2.5 w-2.5 rounded-full bg-indigo-500" />
+      return <div className="relative px-2 pb-2">
+        {row.dayStart && <h3 className="bg-white py-2 text-sm font-semibold text-slate-600">{row.day}</h3>}
+        <article className="relative rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+        <span className="absolute -left-[31px] top-4 h-2.5 w-2.5 rounded-full bg-indigo-500" />
         <div className="flex flex-wrap items-center justify-between gap-2">
           {expandable ? <details><summary className="cursor-pointer font-medium">{title}{group.length > 1 ? ` · ${group.length} defaults` : ''}</summary>
             <div className="mt-2 space-y-2 text-sm">
@@ -1613,7 +1717,8 @@ function Timeline({ events, onOpenStudent }: { events: EventRecord[]; onOpenStud
         </div>
         {group.length === 1 && <p className="mt-1 text-sm text-slate-600"><button type="button" onClick={() => onOpenStudent(event.rollNo)} className="text-indigo-700 hover:underline">{event.studentName ?? event.rollNo} ({event.rollNo})</button> · {event.studentBatch ? `${event.studentBatch === 'junior' ? 'Junior' : 'Senior'} batch` : 'Batch not set'}</p>}
         <p className="mt-1 text-xs text-slate-500">{event.actor === 'system' ? 'System' : event.memberName}</p>
-      </li>;
-    })}</ol>
-  </section>)}</div>;
+        </article>
+      </div>;
+    }}
+  />;
 }

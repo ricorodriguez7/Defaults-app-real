@@ -3,6 +3,8 @@
 import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { downloadWorkbook } from '@/lib/excel-download';
+import { useStagedList } from '@/lib/use-staged-list';
+import VirtualizedTable from './virtualized-table';
 
 type DCStatus = 'Planned' | 'In progress' | 'Completed' | 'Cancelled';
 type Attendance = 'Pending' | 'Present' | 'Absent';
@@ -32,15 +34,6 @@ type PendingDefault = {
   dcStatus: 'Not scheduled' | 'Scheduled' | 'To discuss' | 'Deferred' | 'Decided';
   discussion?: { reason?: string; discussionDate?: string; notes?: Array<{ byName: string; at: string; text: string }>; raisedByName?: string };
   deferral?: { until?: string; reason?: string; byName?: string; history?: Array<{ until: string; reason: string; at: string; byName?: string }> };
-};
-
-type PendingStudent = {
-  rollNo: string;
-  name: string;
-  batch?: 'junior' | 'senior';
-  defaultCount: number;
-  daysWaiting: number;
-  defaults: PendingDefault[];
 };
 
 type PendingPlannerRow = {
@@ -96,6 +89,31 @@ async function responseJson(response: Response) {
   return data;
 }
 
+async function loadAllDcEntries(dcId: string): Promise<DCDetail> {
+  const url = new URL(`/api/dcs/${encodeURIComponent(dcId)}/entries`, window.location.origin);
+  url.searchParams.set('limit', '200');
+  const entries: DCEntry[] = [];
+  let cursor: string | null = null;
+  let dc: DCRecord | undefined;
+  do {
+    if (cursor) url.searchParams.set('cursor', cursor);
+    else url.searchParams.delete('cursor');
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!(response.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
+      throw new Error('The server returned an unexpected response.');
+    }
+    const page = await responseJson(response);
+    if (!Array.isArray(page.items) || typeof page.total !== 'number' || typeof page.nextCursor !== 'string' && page.nextCursor !== null) {
+      throw new Error('The server returned an invalid DC entries response.');
+    }
+    entries.push(...page.items);
+    dc = page.meta?.dc ?? dc;
+    cursor = page.nextCursor;
+  } while (cursor);
+  if (!dc) throw new Error('The server did not return the DC details.');
+  return { dc, entries };
+}
+
 function statusStyle(status: string) {
   if (status === 'Completed' || status === 'Present' || status === 'Keep') return 'status-badge status-success';
   if (status === 'Cancelled' || status === 'Absent' || status === 'Remove') return 'status-badge status-danger';
@@ -118,11 +136,8 @@ export default function DCTab({
 }) {
   const [dcs, setDcs] = useState<DCRecord[]>([]);
   const [roster, setRoster] = useState<RosterStudent[]>([]);
-  const [pendingStudents, setPendingStudents] = useState<PendingStudent[]>([]);
-  const [toDiscussDefaults, setToDiscussDefaults] = useState<PendingDefault[]>([]);
-  const [deferredDefaults, setDeferredDefaults] = useState<PendingDefault[]>([]);
-  const [dueDefaults, setDueDefaults] = useState<PendingDefault[]>([]);
   const [pendingCounts, setPendingCounts] = useState({ ready: 0, toDiscuss: 0, deferred: 0, due: 0 });
+  const [activeDcId, setActiveDcId] = useState('');
   const [pendingFilter, setPendingFilter] = useState<'ready' | 'discussion' | 'deferred' | 'due'>('ready');
   const [pendingBatchFilter, setPendingBatchFilter] = useState('');
   const [pendingSearch, setPendingSearch] = useState('');
@@ -161,16 +176,28 @@ export default function DCTab({
   const [workflowDate, setWorkflowDate] = useState('');
   const [discussionNotes, setDiscussionNotes] = useState<Record<string, string>>({});
   const [decisionDraft, setDecisionDraft] = useState<{ defaultId: string; rollNo: string; decision: DCDecision; reason: string; until: string; discussionDate: string } | null>(null);
+  const detailUrl = useMemo(() => {
+    const params = new URLSearchParams();
+    if (studentSearch.trim()) params.set('q', studentSearch.trim());
+    if (attendanceFilter !== 'all') params.set('attendance', attendanceFilter);
+    if (attendanceBatchFilter) params.set('batch', attendanceBatchFilter);
+    return activeDcId ? `/api/dcs/${encodeURIComponent(activeDcId)}/entries?${params.toString()}` : '/api/dcs';
+  }, [activeDcId, studentSearch, attendanceFilter, attendanceBatchFilter]);
+  const entryList = useStagedList<DCEntry>(detailUrl, Boolean(activeDcId));
+  const rosterList = useStagedList<RosterStudent>('/api/students', true);
+  const pendingListUrl = useMemo(() => {
+    const params = new URLSearchParams({ status: pendingFilter });
+    if (pendingBatchFilter) params.set('batch', pendingBatchFilter);
+    if (pendingSearch.trim()) params.set('q', pendingSearch.trim());
+    return `/api/dcs/planner?${params.toString()}`;
+  }, [pendingFilter, pendingBatchFilter, pendingSearch]);
+  const pendingList = useStagedList<PendingPlannerRow>(pendingListUrl, true);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await responseJson(await fetch('/api/dcs', { cache: 'no-store' }));
+      const data = await responseJson(await fetch('/api/dcs?summaryOnly=true', { cache: 'no-store' }));
       setDcs(data.dcs);
-      setPendingStudents(data.pendingStudents);
-      setToDiscussDefaults(data.toDiscussDefaults);
-      setDeferredDefaults(data.deferredDefaults);
-      setDueDefaults(data.dueDefaults);
       setPendingCounts({
         ready: data.readyDefaultCount,
         toDiscuss: data.toDiscussCount,
@@ -191,6 +218,7 @@ export default function DCTab({
   }, []);
 
   function openDc(dcId: string) {
+    setActiveDcId(dcId);
     setStudentSearch('');
     setLookupResult(null);
     setAttendanceFilter('all');
@@ -200,44 +228,37 @@ export default function DCTab({
   }
 
   const loadDetail = useCallback(async (dcId: string) => {
-    try {
-      const data = await responseJson(await fetch(`/api/dcs/${encodeURIComponent(dcId)}`, { cache: 'no-store' }));
-      setDetail(data);
-      setReschedule({ date: data.dc.date, time: data.dc.time || '', venue: data.dc.venue || '', notes: data.dc.notes || '' });
-      if (data.autoAdd?.message) setMessage(data.autoAdd.message);
-      setError('');
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Unable to load the DC planner.');
-    }
-  }, []);
+    setActiveDcId(dcId);
+    setDetail(null);
+    setError('');
+    entryList.refresh();
+  }, [entryList.refresh]);
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
+  useEffect(() => setRoster(rosterList.items), [rosterList.items]);
   useEffect(() => {
-    let active = true;
-    void fetch('/api/students', { cache: 'no-store' }).then(responseJson)
-      .then((students: RosterStudent[]) => { if (active) setRoster(students); })
-      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : 'Unable to load the student roster.'); });
-    return () => { active = false; };
-  }, []);
+    if (!activeDcId) {
+      setDetail(null);
+      return;
+    }
+    const dc = entryList.meta.dc as DCRecord | undefined;
+    setDetail((current) => {
+      const currentDc = dc ?? (current?.dc.id === activeDcId ? current.dc : undefined);
+      return currentDc ? { dc: currentDc, entries: entryList.items } : current;
+    });
+    const loadedDc = dc;
+    if (loadedDc) setReschedule({ date: loadedDc.date, time: loadedDc.time || '', venue: loadedDc.venue || '', notes: loadedDc.notes || '' });
+  }, [activeDcId, entryList.items, entryList.meta]);
 
-  const pendingCount = pendingStudents.length;
-  const pendingRows = pendingFilter === 'ready'
-    ? pendingStudents
-    : pendingFilter === 'discussion'
-      ? toDiscussDefaults
-      : pendingFilter === 'deferred'
-        ? deferredDefaults
-        : dueDefaults;
-  const visiblePendingRows = pendingRows.filter((item) =>
-    !pendingBatchFilter || (pendingBatchFilter === 'not_set' ? !item.batch : item.batch === pendingBatchFilter),
-  );
-  const attendanceComplete = Boolean(detail?.entries.length) && detail?.entries.every((entry) => entry.attendance !== 'Pending');
-  const attendanceCounts = useMemo(() => ({
+  const pendingCount = pendingList.total;
+  const listAttendanceCounts = entryList.meta.attendanceCounts as { total: number; present: number; absent: number; pending: number } | undefined;
+  const attendanceCounts = useMemo(() => listAttendanceCounts ?? ({
     total: detail?.entries.length ?? 0,
     present: detail?.entries.filter((entry) => entry.attendance === 'Present').length ?? 0,
     absent: detail?.entries.filter((entry) => entry.attendance === 'Absent').length ?? 0,
     pending: detail?.entries.filter((entry) => entry.attendance === 'Pending').length ?? 0,
-  }), [detail]);
+  }), [detail, listAttendanceCounts]);
+  const attendanceComplete = attendanceCounts.total > 0 && attendanceCounts.pending === 0;
   const attendanceNearlyComplete = attendanceCounts.total > 0 &&
     attendanceCounts.pending > 0 &&
     (attendanceCounts.present + attendanceCounts.absent) / attendanceCounts.total >= 0.8;
@@ -254,38 +275,8 @@ export default function DCTab({
       return attendanceMatches && searchMatches;
     });
   }, [detail, studentSearch, attendanceFilter, attendanceBatchFilter]);
-  const visiblePendingStudents = useMemo(() => pendingStudents.filter((student) =>
-    !pendingBatchFilter || (pendingBatchFilter === 'not_set' ? !student.batch : student.batch === pendingBatchFilter),
-  ), [pendingStudents, pendingBatchFilter]);
   const pendingPlannerRows = useMemo(() => {
-    let rows: PendingPlannerRow[];
-    if (pendingFilter === 'ready') {
-      rows = visiblePendingStudents.map((student) => ({
-        ...student,
-        defaultCount: student.defaults.length,
-        status: 'Ready' as const,
-      }));
-    } else {
-      const byRollNo = new Map<string, PendingDefault[]>();
-      for (const record of visiblePendingRows as PendingDefault[]) {
-        byRollNo.set(record.rollNo, [...(byRollNo.get(record.rollNo) ?? []), record]);
-      }
-      rows = Array.from(byRollNo.entries()).map(([rollNo, defaults]) => {
-        const oldestDate = defaults.map((record) => record.date).filter(Boolean).sort()[0];
-        const daysWaiting = oldestDate ? Math.max(0, Math.floor((Date.now() - new Date(`${oldestDate}T00:00:00`).getTime()) / 86_400_000)) : 0;
-        return {
-          rollNo,
-          name: defaults[0].name,
-          batch: defaults[0].batch,
-          defaults,
-          defaultCount: defaults.length,
-          daysWaiting,
-          status: pendingFilter === 'discussion' ? 'To discuss' : pendingFilter === 'deferred' ? 'Deferred' : 'Due now',
-        };
-      });
-    }
-    const query = normalizeLookup(pendingSearch);
-    rows = rows.filter((row) => (!query || normalizeLookup(row.rollNo).includes(query) || normalizeName(row.name).includes(normalizeName(pendingSearch))));
+    const rows = [...pendingList.items];
     rows.sort((a, b) => {
       const comparison = pendingSort === 'rollNo' ? a.rollNo.localeCompare(b.rollNo)
         : pendingSort === 'name' ? a.name.localeCompare(b.name)
@@ -294,11 +285,15 @@ export default function DCTab({
       return comparison * (pendingSortDirection === 'asc' ? 1 : -1);
     });
     return rows;
-  }, [pendingFilter, visiblePendingStudents, visiblePendingRows, pendingSearch, pendingSort, pendingSortDirection]);
+  }, [pendingList.items, pendingSort, pendingSortDirection]);
   const pendingPageCount = Math.max(1, Math.ceil(pendingPlannerRows.length / pendingPageSize));
   const pagedPendingRows = pendingPlannerRows.slice((pendingPage - 1) * pendingPageSize, pendingPage * pendingPageSize);
   const completionSummary = useMemo(() => {
     if (!detail) return null;
+    const summary = entryList.meta.completionSummary as {
+      present: number; absent: number; remove: number; keep: number; undecided: number; discuss: number; defer: number;
+    } | undefined;
+    if (summary) return summary;
     const presentEntries = detail.entries.filter((entry) => entry.attendance === 'Present');
     return {
       present: presentEntries.length,
@@ -309,7 +304,7 @@ export default function DCTab({
       discuss: presentEntries.reduce((count, entry) => count + entry.defaults.filter((record) => record.decision === 'Discuss with team').length, 0),
       defer: presentEntries.reduce((count, entry) => count + entry.defaults.filter((record) => record.decision === 'Defer').length, 0),
     };
-  }, [detail]);
+  }, [detail, entryList.meta]);
 
   async function mutateDc(dcId: string, payload: Record<string, unknown>, successMessage?: string): Promise<boolean> {
     setBusy(true);
@@ -626,9 +621,7 @@ export default function DCTab({
     setBusy(true);
     try {
       const records = all ? dcs : detail ? [detail.dc] : [];
-      const details = all
-        ? await Promise.all(records.map(async (dc) => responseJson(await fetch(`/api/dcs/${encodeURIComponent(dc.id)}`, { cache: 'no-store' }))))
-        : detail ? [detail] : [];
+      const details = await Promise.all(records.map((dc) => loadAllDcEntries(dc.id)));
       const rows = details.flatMap((item: DCDetail) => item.entries.flatMap((entry) => {
         const defaults = entry.defaults.length ? entry.defaults : [null];
         return defaults.map((record) => ({
@@ -692,8 +685,7 @@ export default function DCTab({
 
   async function completeDc() {
     if (!detail || !completionSummary) return;
-    const absentRollNos = detail.entries.filter((entry) => entry.attendance === 'Absent').map((entry) => entry.rollNo);
-    const confirmation = `Complete this DC?\n\n${completionSummary.present} present, ${completionSummary.absent} absent, ${completionSummary.remove} defaults to remove, ${completionSummary.keep} to keep, ${completionSummary.undecided} undecided, ${completionSummary.discuss} to discuss, ${completionSummary.defer} deferred.\n\nAbsent students: ${absentRollNos.join(', ') || 'None'}`;
+    const confirmation = `Complete this DC?\n\n${completionSummary.present} present, ${completionSummary.absent} absent, ${completionSummary.remove} defaults to remove, ${completionSummary.keep} to keep, ${completionSummary.undecided} undecided, ${completionSummary.discuss} to discuss, ${completionSummary.defer} deferred.`;
     if (!window.confirm(confirmation)) return;
     await mutateDc(detail.dc.id, { action: 'complete' }, 'DC completed. Present defaults were decided; absent and undecided defaults returned to the pending list.');
   }
@@ -718,6 +710,7 @@ export default function DCTab({
       setCancelTarget(null);
       setCancelReason('');
       setDetail((current) => current?.dc.id === cancelTarget.id ? null : current);
+      setActiveDcId((current) => current === cancelTarget.id ? '' : current);
     }
   }
 
@@ -753,6 +746,8 @@ export default function DCTab({
   return (
     <div className="space-y-6">
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}</p>}
+      {entryList.error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{entryList.errorMessage} <button type="button" onClick={entryList.retry} className="ml-2 underline">Retry DC entries</button></p>}
+      {rosterList.error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{rosterList.errorMessage} <button type="button" onClick={rosterList.retry} className="ml-2 underline">Retry roster</button></p>}
       {message && <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">{message}</p>}
 
       {workflowTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="presentation">
@@ -819,12 +814,12 @@ export default function DCTab({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-xl font-semibold text-slate-900">Pending defaults</h2>
-            <p className="mt-1 text-sm text-slate-600"><strong>{pendingCount} students</strong> have defaults ready for a DC</p>
+            <p className="mt-1 text-sm text-slate-600"><strong>{pendingCount} students</strong> match this pending-list filter</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button type="button" className={`${buttonClass} btn-secondary`} onClick={() => void syncNow()} disabled={busy}>{busy ? 'Syncing…' : 'Sync now'}</button>
             <button type="button" className={`${buttonClass} btn-secondary`} onClick={() => void exportDcs(true)} disabled={busy || !dcs.length}>Export all DCs</button>
-            <button type="button" className={`${buttonClass} btn-primary`} onClick={() => { setShowPlanForm((shown) => !shown); setDetail(null); }}>Plan a DC</button>
+            <button type="button" className={`${buttonClass} btn-primary`} onClick={() => { setShowPlanForm((shown) => !shown); setDetail(null); setActiveDcId(''); }}>Plan a DC</button>
           </div>
         </div>
 
@@ -843,8 +838,11 @@ export default function DCTab({
           <label className="text-sm">Search by roll number or name<input type="search" value={pendingSearch} onChange={(event) => { setPendingSearch(event.target.value); setPendingPage(1); }} className={fieldClass} placeholder="Search students" /></label>
           <label className="text-sm">Sort by<select value={pendingSort} onChange={(event) => setPendingSort(event.target.value as typeof pendingSort)} className={fieldClass}><option value="daysWaiting">Days waiting</option><option value="rollNo">Roll number</option><option value="name">Name</option><option value="defaultCount">Ready defaults</option></select></label>
           <label className="text-sm">Rows per page<select value={pendingPageSize} onChange={(event) => { setPendingPageSize(Number(event.target.value)); setPendingPage(1); }} className={fieldClass}><option value={25}>25</option><option value={50}>50</option><option value={100}>100</option></select></label>
-          <div className="self-end text-sm text-slate-600">{pendingPlannerRows.length ? (pendingPage - 1) * pendingPageSize + 1 : 0}–{Math.min(pendingPage * pendingPageSize, pendingPlannerRows.length)} of {pendingPlannerRows.length} students</div>
+          <div className="self-end text-sm text-slate-600">{pendingPlannerRows.length ? (pendingPage - 1) * pendingPageSize + 1 : 0}–{Math.min(pendingPage * pendingPageSize, pendingPlannerRows.length)} of {pendingPlannerRows.length} loaded / {pendingList.total} matches</div>
         </div>
+        {pendingList.error && <p role="alert" className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{pendingList.errorMessage} <button type="button" onClick={pendingList.retry} className="ml-2 underline">Retry</button></p>}
+        {!pendingList.error && pendingList.loadingMore && <p role="status" className="mt-3 text-sm text-slate-500">Loaded {pendingPlannerRows.length} of {pendingList.total} students. Loading more…</p>}
+        {pendingList.loading && <p role="status" className="mt-3 text-sm text-slate-500">Loading pending students…</p>}
 
         {showPlanForm && <form onSubmit={createDc} className="mt-5 grid gap-3 rounded-xl border border-indigo-100 bg-indigo-50/60 p-4 sm:grid-cols-2">
           <label className="text-sm font-medium">Date *<input required type="date" value={plan.date} onChange={(event) => setPlan({ ...plan, date: event.target.value })} className={fieldClass} /></label>
@@ -858,12 +856,16 @@ export default function DCTab({
           {pendingFilter === 'ready' && <><label className="min-w-52 text-sm font-medium">Planned DC<select value={targetDc} onChange={(event) => setTargetDc(event.target.value)} className={fieldClass}><option value="">Select a planned DC</option>{dcs.filter((dc) => dc.status === 'Planned').map((dc) => <option key={dc.id} value={dc.id}>{dc.date}{dc.time ? ` · ${dc.time}` : ''}{dc.venue ? ` · ${dc.venue}` : ''}</option>)}</select></label><button type="button" disabled={!targetDc || !selectedRollNos.length || busy} className={`${buttonClass} btn-primary`} onClick={() => void addSelectedStudents()}>Add to DC ({selectedRollNos.length})</button></>}
           {pendingFilter === 'ready' && <><button type="button" disabled={!selectedRollNos.length || busy} className={`${buttonClass} btn-secondary`} onClick={() => { setBulkWorkflowAction('flag_discussion'); setBulkWorkflowReason(''); }}>Flag for team discussion</button>
           <button type="button" disabled={!selectedRollNos.length || busy} className={`${buttonClass} btn-secondary`} onClick={() => { setBulkWorkflowAction('defer'); setBulkWorkflowReason(''); setBulkWorkflowUntil(''); }}>Defer selected</button></>}
-          <button type="button" disabled={!pendingPlannerRows.length} className="min-h-11 rounded-lg border px-3 py-2 text-sm" onClick={() => setSelectedRollNos(Array.from(new Set([...selectedRollNos, ...pendingPlannerRows.map((row) => row.rollNo)])))}>Select all matching</button>
+          <button type="button" disabled={!pendingPlannerRows.length || pendingPlannerRows.length < pendingList.total || pendingList.loadingMore} className="min-h-11 rounded-lg border px-3 py-2 text-sm disabled:opacity-50" onClick={() => setSelectedRollNos(Array.from(new Set([...selectedRollNos, ...pendingPlannerRows.map((row) => row.rollNo)])))}>Select all matching</button>
           <button type="button" disabled={!selectedRollNos.length} className="min-h-11 rounded-lg border px-3 py-2 text-sm" onClick={() => setSelectedRollNos([])}>Clear selection</button>
         </div>
-        <div className="responsive-table mt-3 overflow-hidden rounded-xl border border-slate-200">
-          <table className="dc-roster-table w-full table-fixed text-left text-sm">
-            <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600"><tr>
+        <VirtualizedTable
+          items={pagedPendingRows}
+          getKey={(row) => row.rollNo}
+          estimateSize={56}
+          colSpan={8}
+          className="mt-3 overflow-hidden rounded-xl border border-slate-200"
+          header={<thead className="sticky top-0 z-10 bg-slate-50 text-slate-600"><tr>
               <th className="w-10 px-2 py-2"><input type="checkbox" aria-label="Select all students on this page" checked={pagedPendingRows.length > 0 && pagedPendingRows.every((row) => selectedRollNos.includes(row.rollNo))} onChange={(event) => setSelectedRollNos((current) => event.target.checked ? Array.from(new Set([...current, ...pagedPendingRows.map((row) => row.rollNo)])) : current.filter((rollNo) => !pagedPendingRows.some((row) => row.rollNo === rollNo)))} /></th>
               <th className="px-2 py-2"><button type="button" onClick={() => { setPendingSort('rollNo'); setPendingSortDirection(pendingSortDirection === 'asc' ? 'desc' : 'asc'); }}>Roll no</button></th>
               <th className="px-2 py-2"><button type="button" onClick={() => { setPendingSort('name'); setPendingSortDirection(pendingSortDirection === 'asc' ? 'desc' : 'asc'); }}>Name</button></th>
@@ -871,8 +873,9 @@ export default function DCTab({
               <th className="px-2 py-2"><button type="button" onClick={() => { setPendingSort('defaultCount'); setPendingSortDirection(pendingSortDirection === 'asc' ? 'desc' : 'asc'); }}>Defaults</button></th>
               <th className="px-2 py-2"><button type="button" onClick={() => { setPendingSort('daysWaiting'); setPendingSortDirection(pendingSortDirection === 'asc' ? 'desc' : 'asc'); }}>Days waiting</button></th>
               <th className="px-2 py-2">Status</th><th className="w-12 px-2 py-2">Details</th>
-            </tr></thead>
-            <tbody>{pagedPendingRows.map((row) => <Fragment key={row.rollNo}>
+          </tr></thead>}
+          empty={<tr><td colSpan={8} className="px-3 py-8 text-center text-slate-500">{pendingList.loading ? 'Loading pending students…' : 'No students match these filters.'}</td></tr>}
+          renderRows={(row) => <Fragment>
               <tr className="border-t hover:bg-slate-50">
                 <td data-label="Select" className="px-2 py-2"><input type="checkbox" aria-label={`Select ${row.name}`} checked={selectedRollNos.includes(row.rollNo)} onChange={(event) => setSelectedRollNos((current) => event.target.checked ? [...current, row.rollNo] : current.filter((rollNo) => rollNo !== row.rollNo))} /></td>
                 <td data-label="Roll no" className="px-2 py-2">{row.rollNo}</td><td data-label="Name" className="px-2 py-2 font-medium"><button type="button" onClick={() => onOpenStudent(row.rollNo)} className="text-left text-indigo-700 hover:underline">{row.name}</button></td>
@@ -897,11 +900,8 @@ export default function DCTab({
                   {pendingFilter === 'due' && <span className="text-xs text-slate-600">Previously deferred until {record.deferral?.until === 'next_dc' ? 'Next DC' : record.deferral?.until || '—'} · {record.deferral?.reason || '—'}</span>}
                 </div>)}</div>
               </td></tr>}
-            </Fragment>)}
-              {!pagedPendingRows.length && <tr><td colSpan={8} className="px-3 py-8 text-center text-slate-500">{pendingPlannerRows.length ? 'No students on this page.' : 'No students match these filters.'}</td></tr>}
-            </tbody>
-          </table>
-        </div>
+          </Fragment>}
+        />
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm text-slate-600">{selectedRollNos.length} selected</span>
           <div className="flex items-center gap-2"><button type="button" disabled={pendingPage <= 1} onClick={() => setPendingPage((page) => page - 1)} className="min-h-9 rounded border px-3">Previous</button><span className="text-sm">Page {pendingPage} of {pendingPageCount}</span><button type="button" disabled={pendingPage >= pendingPageCount} onClick={() => setPendingPage((page) => page + 1)} className="min-h-9 rounded border px-3">Next</button></div>
@@ -952,7 +952,7 @@ export default function DCTab({
           <div><h2 className="text-2xl font-semibold">DC planner</h2><p className="mt-1 text-slate-600">{detail.dc.date}{detail.dc.time ? ` · ${detail.dc.time}` : ''}{detail.dc.venue ? ` · ${detail.dc.venue}` : ''}</p>
             <div className="mt-2 flex flex-wrap items-center gap-2"><span className={statusStyle(detail.dc.status)}>{detail.dc.status}</span><span className="text-sm text-slate-600">{attendanceCounts.total} students called</span></div>
           </div>
-          <div className="flex flex-wrap gap-2"><button type="button" className={`${buttonClass} btn-secondary`} onClick={() => void exportDcs(false)} disabled={busy}>Export this DC</button><button type="button" className={`${buttonClass} btn-secondary`} onClick={() => setDetail(null)}>Close</button></div>
+          <div className="flex flex-wrap gap-2"><button type="button" className={`${buttonClass} btn-secondary`} onClick={() => void exportDcs(false)} disabled={busy}>Export this DC</button><button type="button" className={`${buttonClass} btn-secondary`} onClick={() => { setDetail(null); setActiveDcId(''); }}>Close</button></div>
         </div>
         <div className="sticky top-0 z-10 mt-4 rounded-xl border border-slate-200 bg-white/95 p-3 shadow-sm backdrop-blur">
           <label htmlFor="dc-roll-search" className="block text-sm font-semibold">Find a student in this DC</label>
@@ -980,7 +980,7 @@ export default function DCTab({
               ['Absent', `Absent (${attendanceCounts.absent})`],
               ['Pending', `Pending (${attendanceCounts.pending})`],
             ] as const).map(([filter, label]) => <button key={filter} type="button" aria-pressed={attendanceFilter === filter} className={`${buttonClass} ${attendanceFilter === filter ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setAttendanceFilter(filter)}>{label}</button>)}
-            <span className="self-center text-sm text-slate-600">{filteredEntries.length} of {attendanceCounts.total} students</span>
+            <span className="self-center text-sm text-slate-600">{entryList.total} matching of {attendanceCounts.total} students</span>
           </div>
           <label className="mt-3 block max-w-xs text-sm">Filter by batch<select value={attendanceBatchFilter} onChange={(event) => setAttendanceBatchFilter(event.target.value)} className={fieldClass}><option value="">All batches</option><option value="junior">Junior batch</option><option value="senior">Senior batch</option><option value="not_set">Not set</option></select></label>
           {attendanceNearlyComplete && (detail.dc.status === 'Planned' || detail.dc.status === 'In progress') &&
@@ -1005,14 +1005,21 @@ export default function DCTab({
           </form>
         </div>}
         {detail.dc.notes && <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{detail.dc.notes}</p>}
-        {!detail.entries.length && <p className="mt-5 rounded-xl bg-slate-50 p-5 text-sm text-slate-600">No students are assigned to this DC yet.</p>}
-        {detail.entries.length > 0 && !filteredEntries.length && !lookupResult && <p className="mt-5 rounded-xl bg-slate-50 p-5 text-sm text-slate-600">No students match this search and attendance filter.</p>}
-        <div className="responsive-table mt-5 overflow-hidden rounded-xl border border-slate-200">
-          <table className="w-full table-fixed text-left text-sm">
-            <thead className="bg-slate-50 text-slate-600"><tr>
+        {entryList.error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{entryList.errorMessage} <button type="button" onClick={entryList.retry} className="ml-2 underline">Retry</button></p>}
+        {!entryList.error && entryList.loadingMore && <p role="status" className="mt-3 text-sm text-slate-500">Loaded {detail.entries.length} of {entryList.total} DC entries. Loading more…</p>}
+        {entryList.loading && <p role="status" className="mt-3 text-sm text-slate-500">Loading DC entries…</p>}
+        {entryList.total === 0 && !entryList.loading && <p className="mt-5 rounded-xl bg-slate-50 p-5 text-sm text-slate-600">No students match this search and attendance filter.</p>}
+        <VirtualizedTable
+          items={filteredEntries}
+          getKey={(entry) => entry.rollNo}
+          estimateSize={64}
+          colSpan={6}
+          className="mt-5 overflow-hidden rounded-xl border border-slate-200"
+          header={<thead className="bg-slate-50 text-slate-600"><tr>
               <th className="px-3 py-2">Roll no</th><th className="px-3 py-2">Student</th><th className="px-3 py-2">Batch</th><th className="px-3 py-2">Attendance</th><th className="px-3 py-2">Decision summary</th><th className="w-14 px-2 py-2">Details</th>
-            </tr></thead>
-            <tbody>{filteredEntries.map((entry) => <Fragment key={entry.rollNo}>
+          </tr></thead>}
+          empty={<tr><td colSpan={6} className="px-3 py-4 text-center text-slate-500">{entryList.loading ? 'Loading DC entries…' : 'No students match this search and attendance filter.'}</td></tr>}
+          renderRows={(entry) => <>
               <tr className="border-t border-slate-200 hover:bg-slate-50">
                 <td data-label="Roll no" className="px-3 py-3"><button type="button" onClick={() => onOpenStudent(entry.rollNo)} className="text-indigo-700 hover:underline">{entry.rollNo}</button></td>
                 <td data-label="Student" className="px-3 py-3 font-medium"><button type="button" onClick={() => onOpenStudent(entry.rollNo)} className="text-left text-indigo-700 hover:underline">{entry.studentName}</button></td>
@@ -1044,9 +1051,8 @@ export default function DCTab({
             <label className="mt-4 block text-sm font-medium">Remarks<textarea disabled={(detail.dc.status !== 'Planned' && detail.dc.status !== 'In progress') || busy} defaultValue={entry.remarks} onBlur={(event) => void saveRemarks(entry, event.target.value)} rows={2} maxLength={2000} placeholder="Reason accepted, warning issued…" className={fieldClass} /></label>
             {detail.dc.status === 'Planned' && <button type="button" className={`${buttonClass} btn-danger mt-3`} onClick={() => void removeStudent(entry)} disabled={busy}>Remove student from DC</button>}
               </td></tr>}
-            </Fragment>)}</tbody>
-          </table>
-        </div>
+          </>}
+        />
         {(detail.dc.status === 'Planned' || detail.dc.status === 'In progress') && <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
           <p className="text-sm text-slate-600">{attendanceComplete ? 'All students have an attendance status.' : 'Mark every student Present or Absent before completing this DC.'}</p>
           <button type="button" className={`${buttonClass} btn-primary`} disabled={!attendanceComplete || busy} onClick={() => void completeDc()}>Complete DC</button>

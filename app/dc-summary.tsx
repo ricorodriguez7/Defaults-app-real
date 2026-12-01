@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { useStagedList } from '@/lib/use-staged-list';
 
 type DcOverview = {
   id: string;
@@ -41,7 +42,6 @@ function sumCounts(items: Array<{ [key: string]: number | string | undefined } |
 export default function DCSummaryTab({ onOpenStudent }: { onOpenStudent: (rollNo: string) => void }) {
   const [dcs, setDcs] = useState<DcOverview[]>([]);
   const [selectedDcId, setSelectedDcId] = useState('');
-  const [detail, setDetail] = useState<DcDetail | null>(null);
   const [range, setRange] = useState({ from: '', to: '' });
   const [decisionFilter, setDecisionFilter] = useState('all');
   const [loading, setLoading] = useState(true);
@@ -53,7 +53,7 @@ export default function DCSummaryTab({ onOpenStudent }: { onOpenStudent: (rollNo
     async function loadOverview() {
       setLoading(true);
       try {
-        const response = await fetch('/api/dcs', { cache: 'no-store' });
+        const response = await fetch('/api/dcs?summaryOnly=true', { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || 'Unable to load DC summary.');
         if (!active) return;
@@ -72,25 +72,14 @@ export default function DCSummaryTab({ onOpenStudent }: { onOpenStudent: (rollNo
     return () => { active = false; };
   }, []);
 
-  useEffect(() => {
-    if (!selectedDcId) {
-      setDetail(null);
-      return;
-    }
-    let active = true;
-    async function loadDetail() {
-      try {
-        const response = await fetch(`/api/dcs/${encodeURIComponent(selectedDcId)}`, { cache: 'no-store' });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.message || 'Unable to load the selected DC.');
-        if (active) setDetail(data);
-      } catch (caught) {
-        if (active) setError(caught instanceof Error ? caught.message : 'Unable to load the selected DC.');
-      }
-    }
-    void loadDetail();
-    return () => { active = false; };
-  }, [selectedDcId]);
+  const detailList = useStagedList<Entry>(
+    selectedDcId ? `/api/dcs/${encodeURIComponent(selectedDcId)}/entries` : '',
+    Boolean(selectedDcId),
+  );
+  const detail = useMemo<DcDetail | null>(() => {
+    const dc = detailList.meta.dc as DcOverview | undefined;
+    return dc?.id === selectedDcId ? { dc, entries: detailList.items } : null;
+  }, [detailList.items, detailList.meta, selectedDcId]);
 
   const visibleDcList = useMemo(() => {
     return [...dcs]
@@ -232,6 +221,9 @@ export default function DCSummaryTab({ onOpenStudent }: { onOpenStudent: (rollNo
 
       {error && <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</p>}
       {autoAddMessage && <p role="status" className="rounded-lg border border-indigo-100 bg-indigo-50 px-4 py-3 text-sm text-indigo-900">{autoAddMessage}</p>}
+      {detailList.error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{detailList.errorMessage} <button type="button" onClick={detailList.retry} className="ml-2 underline">Retry</button></p>}
+      {!detailList.error && detailList.loadingMore && <p role="status" className="text-sm text-slate-500">Loaded {detailList.items.length} of {detailList.total} DC entries. Loading more…</p>}
+      {detailList.loading && <p role="status" className="text-sm text-slate-500">Loading selected DC…</p>}
 
       {!loading && activeDc && (
         <>
@@ -341,7 +333,7 @@ export default function DCSummaryTab({ onOpenStudent }: { onOpenStudent: (rollNo
         </>
       )}
 
-      {!loading && !activeDc && <p className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-600">No DC data is available yet.</p>}
+      {!loading && !selectedDcId && <p className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-600">No DC data is available yet.</p>}
     </section>
   );
 }

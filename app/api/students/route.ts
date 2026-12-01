@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
+import { ObjectId } from 'mongodb';
 import { getAuthorizedEmail } from '@/lib/authorization';
 import { getApiErrorMessage, requestExceedsBodyLimit } from '@/lib/database-errors';
 import { getDb, writeAuditEntry } from '@/lib/mongodb';
+import { pageLimit } from '@/lib/list-cursor';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,7 +31,8 @@ export async function GET(request: Request) {
     if (!email) return NextResponse.json({ message: 'Sign in with an authorized account.' }, { status: 401 });
 
     const db = await getDb();
-    const rollNo = new URL(request.url).searchParams.get('rollNo');
+    const params = new URL(request.url).searchParams;
+    const rollNo = params.get('rollNo');
     const students = db.collection('students');
 
     if (rollNo) {
@@ -40,6 +43,89 @@ export async function GET(request: Request) {
       return student
         ? NextResponse.json({ found: true, student: { ...student, batchLabel: batchLabel(student.batch) } })
         : NextResponse.json({ found: false, message: 'No student found for that roll number.' });
+    }
+
+    if (params.has('limit')) {
+      const limit = pageLimit(params.get('limit'));
+      const rawCursor = params.get('cursor');
+      let cursor: { snapshotId: ObjectId; rollNoNormalized: string } | null = null;
+      if (rawCursor) {
+        try {
+          const parsed = JSON.parse(Buffer.from(rawCursor, 'base64url').toString('utf8')) as {
+            snapshotId?: string;
+            rollNoNormalized?: string;
+          };
+          if (!parsed.snapshotId || !ObjectId.isValid(parsed.snapshotId) || typeof parsed.rollNoNormalized !== 'string') {
+            throw new Error('Invalid roster cursor.');
+          }
+          cursor = { snapshotId: new ObjectId(parsed.snapshotId), rollNoNormalized: parsed.rollNoNormalized };
+        } catch {
+          return NextResponse.json({ error: 'Invalid roster cursor.' }, { status: 400 });
+        }
+      }
+      const snapshotId = cursor?.snapshotId ?? new ObjectId();
+      const query: Record<string, unknown> = { _id: { $lte: snapshotId } };
+      const batch = params.get('batch');
+      if (batch) {
+        if (!['junior', 'senior', 'not_set'].includes(batch)) {
+          return NextResponse.json({ error: 'Choose a valid student batch.' }, { status: 400 });
+        }
+        query.batch = batch === 'not_set' ? { $in: [null, ''] } : batch;
+      }
+      const search = params.get('q')?.trim();
+      if (search) {
+        const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        query.$or = [
+          { rollNo: { $regex: escaped, $options: 'i' } },
+          { name: { $regex: escaped, $options: 'i' } },
+        ];
+      }
+      if (cursor) query.rollNoNormalized = { $gt: cursor.rollNoNormalized };
+      const totalQuery = { ...query };
+      delete totalQuery.rollNoNormalized;
+      const [total, fetched] = await Promise.all([
+        students.countDocuments(totalQuery),
+        students.find(query, {
+          projection: { _id: 1, rollNo: 1, rollNoNormalized: 1, name: 1, batch: 1, numberOfDefaults: 1, lockPenaltyStatus: 1 },
+        }).sort({ rollNoNormalized: 1 }).limit(limit + 1).toArray(),
+      ]);
+      const hasMore = fetched.length > limit;
+      const page = fetched.slice(0, limit);
+      const pageRollNos = page.map((student) => student.rollNoNormalized);
+      const defaultCountsByRollNo = pageRollNos.length ? await db.collection('defaults').aggregate<{ _id: string; active: number; removed: number }>([
+        { $match: { rollNoNormalized: { $in: pageRollNos } } },
+        { $group: {
+          _id: '$rollNoNormalized',
+          active: { $sum: { $cond: [{ $ne: ['$status', 'removed'] }, 1, 0] } },
+          removed: { $sum: { $cond: [{ $eq: ['$status', 'removed'] }, 1, 0] } },
+        } },
+      ]).toArray() : [];
+      const defaultsByRollNo = new Map(defaultCountsByRollNo.map((entry) => [entry._id, entry]));
+      const items = page.map((student) => {
+        const { _id, rollNoNormalized, ...publicStudent } = student;
+        const defaultCounts = defaultsByRollNo.get(rollNoNormalized);
+        return {
+          ...publicStudent,
+          batchLabel: batchLabel(student.batch),
+          numberOfDefaults: defaultCounts?.active ?? student.numberOfDefaults ?? 0,
+          numberOfRemovedDefaults: defaultCounts?.removed ?? 0,
+        };
+      });
+      const lastStudent = page[page.length - 1];
+      const nextCursor = hasMore && lastStudent
+        ? Buffer.from(JSON.stringify({ snapshotId: snapshotId.toHexString(), rollNoNormalized: lastStudent.rollNoNormalized })).toString('base64url')
+        : null;
+      const batchCounts = await students.aggregate<{ _id: string | null; count: number }>([
+        { $match: { _id: { $lte: snapshotId } } },
+        { $group: { _id: '$batch', count: { $sum: 1 } } },
+      ]).toArray();
+      const counts = { junior: 0, senior: 0, notSet: 0 };
+      for (const item of batchCounts) {
+        if (item._id === 'junior') counts.junior = item.count;
+        else if (item._id === 'senior') counts.senior = item.count;
+        else counts.notSet += item.count;
+      }
+      return NextResponse.json({ items, nextCursor, total, meta: { batchCounts: counts } });
     }
 
     const roster = await students.find(

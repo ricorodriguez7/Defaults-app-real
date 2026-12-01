@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { downloadWorkbook } from '@/lib/excel-download';
+import { useStagedList } from '@/lib/use-staged-list';
+import VirtualizedTable from './virtualized-table';
 
 type BatchCounts = {
   called: number;
@@ -70,6 +72,12 @@ export default function DashboardDCTab({ onOpenStudent }: { onOpenStudent: (roll
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const detailUrl = useMemo(() => {
+    const params = new URLSearchParams();
+    if (batch !== 'both') params.set('batch', batch);
+    return selectedId ? `/api/dashboard/dcs/${encodeURIComponent(selectedId)}?${params.toString()}` : '/api/dashboard/dcs';
+  }, [selectedId, batch]);
+  const detailList = useStagedList<RemovedDefault>(detailUrl, Boolean(selectedId));
 
   useEffect(() => {
     let active = true;
@@ -85,14 +93,9 @@ export default function DashboardDCTab({ onOpenStudent }: { onOpenStudent: (roll
       setDetail(null);
       return;
     }
-    let active = true;
-    setBusy(true);
-    void fetch(`/api/dashboard/dcs/${encodeURIComponent(selectedId)}`, { cache: 'no-store' }).then(responseJson)
-      .then((data: DetailResponse) => { if (active) setDetail(data); })
-      .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : 'Unable to load removed defaults.'); })
-      .finally(() => { if (active) setBusy(false); });
-    return () => { active = false; };
-  }, [selectedId]);
+    const dc = detailList.meta.dc as DashboardDc | undefined;
+    if (dc) setDetail({ dc, records: detailList.items });
+  }, [selectedId, detailList.meta, detailList.items]);
 
   const visibleDcs = useMemo(() => dcs.filter((dc) =>
     (!range.from || !dc.date || dc.date >= range.from) &&
@@ -126,9 +129,7 @@ export default function DashboardDCTab({ onOpenStudent }: { onOpenStudent: (roll
     };
   }, { called: 0, present: 0, absent: 0, removed: 0, kept: 0, outstanding: 0 });
 
-  const detailRecords = useMemo(() => detail?.records.filter((record) =>
-    batch === 'both' || record.batch === batch,
-  ) ?? [], [detail, batch]);
+  const detailRecords = detail?.records ?? [];
 
   async function exportWorkbook(records: DashboardDc[]) {
     setBusy(true);
@@ -193,6 +194,7 @@ export default function DashboardDCTab({ onOpenStudent }: { onOpenStudent: (roll
       </div>
     </div>
     {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+    {selectedId && detailList.error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{detailList.errorMessage} <button type="button" onClick={detailList.retry} className="ml-2 underline">Retry</button></p>}
     {loading ? <p role="status" className="text-sm text-slate-500">Loading DC history…</p> : <div className="responsive-table rounded-2xl border border-slate-200 bg-white shadow-sm">
       <table className="min-w-full table-fixed text-left text-sm">
         <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600"><tr>
@@ -216,19 +218,24 @@ export default function DashboardDCTab({ onOpenStudent }: { onOpenStudent: (roll
 
     {detail && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><p className="text-sm font-semibold uppercase tracking-wide text-indigo-700">{detail.dc.date || 'No DC date (imported)'}</p><h3 className="mt-1 text-xl font-bold">{detailRecords.length} defaults removed</h3></div>
+        <div><p className="text-sm font-semibold uppercase tracking-wide text-indigo-700">{detail.dc.date || 'No DC date (imported)'}</p><h3 className="mt-1 text-xl font-bold">{detailList.total} defaults removed</h3></div>
         <div className="flex gap-2"><button type="button" disabled={busy} onClick={() => void exportWorkbook([detail.dc])} className="min-h-11 rounded-lg border px-3 py-2 text-sm">Export this DC</button><button type="button" onClick={() => setSelectedId('')} className="min-h-11 rounded-lg border px-3 py-2 text-sm">Close details</button></div>
       </div>
-      {busy && <p role="status" className="mt-3 text-sm text-slate-500">Loading or exporting…</p>}
+      {(busy || detailList.loading || detailList.loadingMore) && <p role="status" className="mt-3 text-sm text-slate-500">{busy ? 'Loading or exporting…' : `Loaded ${detailRecords.length} of ${detailList.total} removals…`}</p>}
+      {detailList.error && <p role="alert" className="mt-3 text-sm text-rose-700">{detailList.errorMessage} <button type="button" onClick={detailList.retry} className="ml-2 underline">Retry</button></p>}
       <div className="mt-4 flex flex-wrap gap-2">{Object.entries(dateBreakdown).sort(([a], [b]) => a.localeCompare(b)).map(([date, count]) => <span key={date} className="rounded-full bg-slate-100 px-3 py-1.5 text-sm">{date}: {count} removed</span>)}</div>
-      <div className="responsive-table mt-4">
-        <table className="min-w-full table-fixed text-left text-sm">
-          <thead className="bg-slate-50 text-slate-600"><tr>{['Student', 'Roll number', 'Batch', 'Company', 'Default type', 'Date logged', 'Removal reason / remarks'].map((title) => <th key={title} className="px-3 py-2">{title}</th>)}</tr></thead>
-          <tbody>{detailRecords.map((record) => <tr key={record.id} className="border-t text-slate-600"><td className="px-3 py-2"><button type="button" onClick={() => onOpenStudent(record.rollNo)} className="text-left text-indigo-700 hover:underline">{record.studentName}</button></td><td className="px-3 py-2"><button type="button" onClick={() => onOpenStudent(record.rollNo)} className="text-indigo-700 hover:underline">{record.rollNo}</button></td><td className="px-3 py-2">{batchLabel(record.batch)}</td><td className="px-3 py-2">{record.company}</td><td className="px-3 py-2">{record.typeName}</td><td className="px-3 py-2">{record.date}</td><td className="px-3 py-2">{record.removeReason || '—'}</td></tr>)}
-            {!detailRecords.length && <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-500">No removed defaults are recorded for this DC and batch.</td></tr>}
-          </tbody>
-        </table>
-      </div>
+      <VirtualizedTable
+        items={detailRecords}
+        getKey={(record) => record.id}
+        estimateSize={48}
+        colSpan={7}
+        className="mt-4"
+        header={<thead className="sticky top-0 z-10 bg-slate-50 text-slate-600"><tr>{['Student', 'Roll number', 'Batch', 'Company', 'Default type', 'Date logged', 'Removal reason / remarks'].map((title) => <th key={title} className="px-3 py-2">{title}</th>)}</tr></thead>}
+        empty={<tr><td colSpan={7} className="px-3 py-6 text-center text-slate-500">{detailList.loading ? 'Loading removals…' : 'No removed defaults are recorded for this DC and batch.'}</td></tr>}
+        renderRow={(record) => <>
+          <td className="px-3 py-2"><button type="button" onClick={() => onOpenStudent(record.rollNo)} className="text-left text-indigo-700 hover:underline">{record.studentName}</button></td><td className="px-3 py-2"><button type="button" onClick={() => onOpenStudent(record.rollNo)} className="text-indigo-700 hover:underline">{record.rollNo}</button></td><td className="px-3 py-2">{batchLabel(record.batch)}</td><td className="px-3 py-2">{record.company}</td><td className="px-3 py-2">{record.typeName}</td><td className="px-3 py-2">{record.date}</td><td className="px-3 py-2">{record.removeReason || '—'}</td>
+        </>}
+      />
     </section>}
   </section>;
 }

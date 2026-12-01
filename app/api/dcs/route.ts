@@ -20,7 +20,7 @@ function validTime(value: unknown): value is string {
   return typeof value === 'string' && (!value || /^([01]\d|2[0-3]):[0-5]\d$/.test(value));
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const email = await getAuthorizedEmail();
     if (!email) return NextResponse.json({ message: 'Sign in with an authorized account.' }, { status: 401 });
@@ -90,6 +90,69 @@ export async function GET() {
       syncCurrentDcAutoAdd(transactionDb, session, requestActor.memberId, email, now),
     );
     const currentDcId = (await getCurrentDc(db))?.id ?? '';
+    if (new URL(request.url).searchParams.get('summaryOnly') === 'true') {
+      const [dcs, entryCounts, defaultCounts, readyDefaultCount, toDiscussCount, deferredCount] = await Promise.all([
+        db.collection('dcs').find({}, { projection: { _id: 0 } }).sort({ date: -1, createdAt: -1 }).toArray(),
+        db.collection('dc_entries').aggregate<{
+          _id: string;
+          studentsCalled: number;
+          yetToAttend: number;
+          attended: number;
+          absent: number;
+          defaultsToBeRemoved: number;
+        }>([
+          { $match: { removed: { $ne: true } } },
+          { $group: {
+            _id: '$dcId',
+            studentsCalled: { $sum: 1 },
+            yetToAttend: { $sum: { $cond: [{ $eq: ['$attendance', 'Pending'] }, 1, 0] } },
+            attended: { $sum: { $cond: [{ $eq: ['$attendance', 'Present'] }, 1, 0] } },
+            absent: { $sum: { $cond: [{ $eq: ['$attendance', 'Absent'] }, 1, 0] } },
+            defaultsToBeRemoved: { $sum: { $size: { $filter: {
+              input: { $ifNull: ['$decisions', []] },
+              as: 'decision',
+              cond: { $eq: ['$$decision.decision', 'Remove'] },
+            } } } },
+          } },
+        ]).toArray(),
+        db.collection('defaults').aggregate<{ _id: { dcId: string; dcStatus: string }; count: number }>([
+          { $match: { status: { $ne: 'removed' }, dcId: { $type: 'string' } } },
+          { $group: { _id: { dcId: '$dcId', dcStatus: '$dcStatus' }, count: { $sum: 1 } } },
+        ]).toArray(),
+        db.collection('defaults').countDocuments({
+          status: 'logged',
+          $or: [{ dcStatus: 'Not scheduled' }, { dcStatus: { $exists: false } }],
+        }),
+        db.collection('defaults').countDocuments({ status: { $ne: 'removed' }, dcStatus: 'To discuss' }),
+        db.collection('defaults').countDocuments({ status: { $ne: 'removed' }, dcStatus: 'Deferred' }),
+      ]);
+      const entryCountsByDc = new Map(entryCounts.map((entry) => [entry._id, entry]));
+      const defaultsByDcStatus = new Map(defaultCounts.map((entry) => [`${entry._id.dcId}:${entry._id.dcStatus}`, entry.count]));
+      return NextResponse.json({
+        dcs: dcs.map((dc) => {
+          const counts = entryCountsByDc.get(dc.id);
+          return {
+            ...dc,
+            autoAdd: dc.autoAdd !== false,
+            isCurrent: dc.id === currentDcId,
+            counts: {
+              studentsCalled: counts?.studentsCalled ?? 0,
+              yetToAttend: counts?.yetToAttend ?? 0,
+              attended: counts?.attended ?? 0,
+              absent: counts?.absent ?? 0,
+              defaultsToBeRemoved: dc.status === 'Cancelled' ? 0 : counts?.defaultsToBeRemoved ?? 0,
+              toDiscuss: defaultsByDcStatus.get(`${dc.id}:To discuss`) ?? 0,
+              deferred: defaultsByDcStatus.get(`${dc.id}:Deferred`) ?? 0,
+            },
+          };
+        }),
+        autoAdd,
+        readyDefaultCount,
+        toDiscussCount,
+        deferredCount,
+        dueCount: dueDefaults.length,
+      });
+    }
 
     const [dcs, entries, defaults, students, members, types] = await Promise.all([
       db.collection('dcs').find({}, { projection: { _id: 0 } }).sort({ date: -1, createdAt: -1 }).toArray(),

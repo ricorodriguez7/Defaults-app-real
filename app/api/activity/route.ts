@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getAuthorizedEmail } from '@/lib/authorization';
 import { getApiErrorMessage } from '@/lib/database-errors';
 import { getDb } from '@/lib/mongodb';
+import { pageLimit } from '@/lib/list-cursor';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,8 +24,22 @@ export async function GET(request: Request) {
     const category = params.get('category') || 'important';
     const batch = params.get('batch') || '';
     const skip = Math.max(0, Number.parseInt(params.get('skip') || '0', 10) || 0);
-    const requestedLimit = Number.parseInt(params.get('limit') || '25', 10);
-    const limit = Math.min(10000, Math.max(1, Number.isFinite(requestedLimit) ? requestedLimit : 25));
+    const limit = pageLimit(params.get('limit'), 50);
+    const staged = params.has('limit') && !params.has('skip');
+    let cursor: { snapshotAt: string; at: string; eventId: string } | null = null;
+    const cursorValue = params.get('cursor');
+    if (cursorValue) {
+      try {
+        const parsed: { snapshotAt?: string; at?: string; eventId?: string } =
+          JSON.parse(Buffer.from(cursorValue, 'base64url').toString('utf8'));
+        if (typeof parsed.snapshotAt !== 'string' || typeof parsed.at !== 'string' ||
+          typeof parsed.eventId !== 'string' || Number.isNaN(Date.parse(parsed.snapshotAt)) ||
+          Number.isNaN(Date.parse(parsed.at))) throw new Error('Invalid activity cursor.');
+        cursor = { snapshotAt: parsed.snapshotAt, at: parsed.at, eventId: parsed.eventId };
+      } catch {
+        return NextResponse.json({ error: 'Invalid activity cursor.' }, { status: 400 });
+      }
+    }
 
     if ((from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) || (to && !/^\d{4}-\d{2}-\d{2}$/.test(to))) {
       return NextResponse.json({ message: 'Date filters must use YYYY-MM-DD.' }, { status: 400 });
@@ -63,12 +78,28 @@ export async function GET(request: Request) {
       };
       if (!categories[category]) return NextResponse.json({ message: 'Choose a valid activity category.' }, { status: 400 });
       if (category === 'imports') {
-        const imported = await db.collection('defaults').find({ source: 'excel_import' }).project({ _id: 0, id: 1 }).toArray();
-        query.defaultId = { $in: imported.map((record) => record.id) };
+        const legacyImports = await db.collection('defaults').find(
+          { source: 'excel_import', importBatchId: { $exists: false } },
+          { projection: { _id: 0, id: 1 } },
+        ).toArray();
+        additionalFilters.push({
+          $or: [
+            { importBatchId: { $exists: true } },
+            { defaultId: { $in: legacyImports.map((record) => record.id) } },
+          ],
+        });
       } else additionalFilters.push({ type: { $in: categories[category] } });
       if (category === 'important') {
-        const imported = await db.collection('defaults').find({ source: 'excel_import' }).project({ _id: 0, id: 1 }).toArray();
-        additionalFilters.push({ defaultId: { $nin: imported.map((record) => record.id) } });
+        const legacyImports = await db.collection('defaults').find(
+          { source: 'excel_import', importBatchId: { $exists: false } },
+          { projection: { _id: 0, id: 1 } },
+        ).toArray();
+        additionalFilters.push({
+          $nor: [
+            { importBatchId: { $exists: true } },
+            { defaultId: { $in: legacyImports.map((record) => record.id) } },
+          ],
+        });
       }
     }
     if (batch && !['junior', 'senior', 'not_set'].includes(batch)) {
@@ -93,11 +124,32 @@ export async function GET(request: Request) {
       if (query.memberId) additionalFilters.push({ memberId: query.memberId }, { memberId: { $in: memberIds } });
       else query.memberId = { $in: memberIds };
     }
+    const snapshotAt = cursor?.snapshotAt ?? new Date().toISOString();
+    additionalFilters.push({ at: { $lte: new Date(snapshotAt) } });
+    let cursorCondition: Record<string, unknown> | null = null;
+    if (cursor) {
+      cursorCondition = {
+        $or: [
+          { at: { $lt: new Date(cursor.at) } },
+          { at: new Date(cursor.at), eventId: { $lt: cursor.eventId } },
+        ],
+      };
+      additionalFilters.push(cursorCondition);
+    }
     if (additionalFilters.length) query.$and = [...(Array.isArray(query.$and) ? query.$and as Record<string, unknown>[] : []), ...additionalFilters];
 
     const collection = db.collection('default_events');
-    const total = await collection.countDocuments(query);
-    const events = await collection.find(query).sort({ at: -1, eventId: -1 }).skip(skip).limit(limit).toArray();
+    const totalQuery = { ...query };
+    if (cursorCondition && Array.isArray(totalQuery.$and)) {
+      const countConditions = (totalQuery.$and as Record<string, unknown>[]).filter((condition) => condition !== cursorCondition);
+      if (countConditions.length) totalQuery.$and = countConditions;
+      else delete totalQuery.$and;
+    }
+    const total = await collection.countDocuments(totalQuery);
+    const fetched = await collection.find(query).sort({ at: -1, eventId: -1 })
+      .skip(staged ? 0 : skip).limit(limit + (staged ? 1 : 0)).toArray();
+    const hasMore = staged ? fetched.length > limit : skip + fetched.length < total;
+    const events = staged ? fetched.slice(0, limit) : fetched;
     const rollNos = Array.from(new Set(events.map((event) => event.rollNo)));
     const defaultIds = Array.from(new Set(events.map((event) => event.defaultId).filter(Boolean)));
     const importedDefaults = defaultIds.length
@@ -132,7 +184,18 @@ export async function GET(request: Request) {
         actorLabel: event.type === 'dc_auto_added' || event.type === 'deferral_due' ? 'System' : memberById.get(event.memberId)?.name ?? 'Imported',
       };
     });
-    return NextResponse.json({ events: enrichedEvents, hasMore: skip + events.length < total, nextSkip: skip + events.length, total });
+    const lastEvent = events[events.length - 1];
+    const nextCursor = staged && hasMore && lastEvent
+      ? Buffer.from(JSON.stringify({ snapshotAt, at: new Date(lastEvent.at).toISOString(), eventId: lastEvent.eventId })).toString('base64url')
+      : null;
+    return NextResponse.json({
+      items: enrichedEvents,
+      events: enrichedEvents,
+      hasMore,
+      nextSkip: skip + events.length,
+      nextCursor,
+      total,
+    });
   } catch (error) {
     console.error('Unable to load activity feed from MongoDB.', error);
     return NextResponse.json({ message: getApiErrorMessage(error, 'Unable to load activity.') }, { status: 500 });
